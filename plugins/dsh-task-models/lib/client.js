@@ -776,19 +776,22 @@
               setError("");
             }
             try {
-              const catalogPromise = ctx.remote?.session?.modelCatalog
-                ? ctx.remote.session.modelCatalog()
-                : props.api?.llm?.models({});
+              // 模型目录优先用新版远程接口，逐层兼容旧部署；缺失时不再直接解引用。
+              const catalogPromise = ctx.remote?.models?.catalog
+                ? ctx.remote.models.catalog()
+                : ctx.remote?.session?.modelCatalog
+                  ? ctx.remote.session.modelCatalog()
+                  : props.api?.llm?.models({});
               const [settingsView, modelsResponse] = await Promise.all([
                 settingsRequest("describe", {}, props.api), catalogPromise,
               ]);
-              const modelsValue = modelsResponse.ok === true
+              const modelsValue = modelsResponse?.ok === true
                 ? modelsResponse.value
-                : modelsResponse.result?.ok === true ? modelsResponse.result.value : null;
+                : modelsResponse?.result?.ok === true ? modelsResponse.result.value : null;
               if (!modelsValue) {
-                const detail = modelsResponse.ok === false
+                const detail = modelsResponse?.ok === false
                   ? modelsResponse.error?.message
-                  : modelsResponse.result?.error?.message;
+                  : modelsResponse?.result?.error?.message;
                 throw new Error(detail || "模型目录请求失败");
               }
               const nextRouting = {
