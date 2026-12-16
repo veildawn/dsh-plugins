@@ -7,7 +7,9 @@
  *
  * 设计原则：
  *  1. 单条规则出错绝不抛到调用方——坏规则被标记并跳过，其余规则照常生效。
- *  2. 任何变换都保留原 section 的 `interpolate` 标记，避免破坏 {{var}} 插值。
+ *  2. 任何变换都保留原 section 的全部元数据（`order`、`interpolate`、`complete`、
+ *     `retire`、`replacement` 等），既不破坏 {{var}} 插值，也不让宿主写入
+ *     `system/message` 事件时出现 `undefined` 之类的非 JSON 值。
  *  3. 函数尽量纯：同样的输入必须得到同样的输出，便于预览与实际渲染一致。
  *
  * @module dsh-system-prompt-editor/core
@@ -500,10 +502,15 @@ export function applyRules(sections, config, context = {}, options = {}) {
   const normalized = config && typeof config === 'object' ? config : normalizeConfig({})
 
   // 先做一次浅拷贝，保证后续替换文本时不会改到官方 assembly 里的对象。
+  // 必须保留官方 section 的完整元数据：dsh 0.3 起 assembly 的每个 section 都带
+  // 数值 `order`（以及可选的 complete/retire/replacement 等），宿主会把它写进
+  // system/message 事件的 source.sections 并做无损 JSON 校验；一旦这里只挑
+  // name/text/interpolate，order 就变成 undefined，导致整轮运行直接失败：
+  // session event "system/message" carries non-JSON-serializable data。
   let working = input.map((section) => ({
+    ...section,
     name: asText(section?.name),
     text: asText(section?.text),
-    ...section?.interpolate === undefined ? {} : { interpolate: section.interpolate },
   }))
 
   const ruleResults = []
@@ -539,10 +546,10 @@ export function applyRules(sections, config, context = {}, options = {}) {
       hits += 1
       const outcome = applyActionToText(section.text, rule.action)
       if (outcome.removed) continue
+      // 改写文本时同样保留 order 等全部元数据，只替换 text。
       next.push({
-        name: section.name,
+        ...section,
         text: outcome.text,
-        ...section.interpolate === undefined ? {} : { interpolate: section.interpolate },
       })
     }
 
@@ -561,8 +568,8 @@ export function applyRules(sections, config, context = {}, options = {}) {
     }
   }
 
-  // 自定义段落带 order，官方 assembly 里的段落没有；这里按 order 重新排一次，
-  // 缺 order 的保持原有相对顺序（稳定排序保证这一点）。
+  // 自定义段落与官方段落都带 order；这里按 order 重新排一次，缺 order 的
+  // 保持原有相对顺序（稳定排序保证这一点）。
   working = stableSortByOrder(working)
 
   return { sections: working, ruleResults, appliedRules }

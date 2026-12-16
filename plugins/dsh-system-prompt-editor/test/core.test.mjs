@@ -418,6 +418,57 @@ test('applyRules 保留 interpolate 标记', () => {
   assert.equal(result.sections[0].interpolate, false)
 })
 
+test('applyRules 保留官方 section 的 order 等元数据（system/message 无损 JSON 回归）', () => {
+  // dsh 0.3 起官方 assembly 的每个 section 都带数值 order，宿主会把它随
+  // system/message 事件一起持久化并做无损 JSON 校验。旧实现重写 section 时
+  // 只保留 name/text/interpolate，order 变成 undefined，导致整轮运行失败。
+  const sections = [
+    { name: 'harness:identity', order: -1000, text: 'You are an AI agent powered by DeepSeek Harness.' },
+    { name: 'deployment:persona-prefix', order: 0, text: 'You are a coding agent.' },
+    { name: 'context:file-reference', order: 900, text: 'Tokens prefixed with @ are paths.', replacement: 'Use @ paths.' },
+    { name: 'prompt:complete', order: 100, text: 'Complete prompt.', complete: true },
+    { name: 'tool:retired', order: 1000, text: 'Legacy.', retire: true },
+  ]
+  const config = normalizeConfig({
+    rules: [
+      { id: 'set-identity', match: { kind: 'name', name: 'harness:identity' }, action: { kind: 'setText', text: 'You are Hermes.' } },
+      { id: 'rename-all', match: { kind: 'all' }, action: { kind: 'replaceText', find: 'DeepSeek Harness', replace: 'Hermes', all: true } },
+    ],
+  })
+
+  const result = applyRules(sections, config, {}, { includeAppended: false })
+  const byName = (name) => result.sections.find((section) => section.name === name)
+
+  assert.equal(byName('harness:identity').text, 'You are Hermes.')
+  assert.equal(byName('harness:identity').order, -1000)
+  assert.equal(byName('deployment:persona-prefix').order, 0)
+  assert.equal(byName('context:file-reference').order, 900)
+  assert.equal(byName('context:file-reference').replacement, 'Use @ paths.')
+  assert.equal(byName('prompt:complete').complete, true)
+  assert.equal(byName('tool:retired').retire, true)
+
+  // 每个 section 都必须能无损往返 JSON：order 不能丢，也不能出现 undefined。
+  for (const section of result.sections) {
+    assert.equal(typeof section.order, 'number', `${section.name} 缺少数值 order`)
+    assert.deepEqual(JSON.parse(JSON.stringify(section)), section)
+    assert.equal(Object.values(section).some((value) => value === undefined), false)
+  }
+})
+
+test('applyRules 未命中规则的 section 也保留 order', () => {
+  const sections = [
+    { name: 'harness:identity', order: -1000, text: 'You are an AI agent powered by DeepSeek Harness.' },
+    { name: 'tool-bash', order: 1000, text: 'Check the [exit code: N] marker.' },
+  ]
+  const config = normalizeConfig({
+    rules: [{ id: 'set-identity', match: { kind: 'name', name: 'harness:identity' }, action: { kind: 'setText', text: 'Renamed.' } }],
+  })
+
+  const result = applyRules(sections, config, {}, { includeAppended: false })
+  assert.deepEqual(result.sections.map((section) => section.order), [-1000, 1000])
+  assert.equal(result.sections.some((section) => Object.values(section).includes(undefined)), false)
+})
+
 test('applyRules 默认追加自定义段落', () => {
   const config = normalizeConfig({ appendSections: [{ id: 's', text: 'Always be concise.' }] })
   const result = applyRules(sampleSections(), config)

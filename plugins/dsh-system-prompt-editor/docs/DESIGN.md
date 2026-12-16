@@ -85,7 +85,8 @@ type Action =
   不重写整段，其余内容原样保留。
 - `setText` 用于彻底接管某段。风险更高，前端需给出确认提示。
 - `remove` 等价于“关掉某段提示词”，例如禁用某工具的说明。
-- 所有 action 都保持 `interpolate` 标记不变，避免破坏 `{{model}}` 之类的变量插值。
+- 所有 action 都保持 section 的 `interpolate` 标记不变，避免破坏 `{{model}}` 之类的变量插值；
+  同时保留 `order`、`complete`、`retire`、`replacement` 等全部元数据（见 §4 第 6 条）。
 
 ### 2.2 追加段落（appendSections）
 
@@ -396,9 +397,15 @@ scope 传对了 → 最后看 text 是否为空**。v0.3.3 跳过了第一步，
    避免用户以为生效了。
 4. **重复 id**：后出现的规则被丢弃并告警。
 5. **配置损坏**：回退到默认空配置，日志记录原始错误。
-6. **插值变量**：所有改写都保留原 section 的 `interpolate` 标记。
+6. **插值变量与段落元数据**：所有改写都保留原 section 的 `interpolate` 标记。
    若用户在新文本里写了未知 `{{var}}`，官方渲染期会抛错——
    前端在保存前用当前变量表校验一遍并拦截。
+   改写后的 section 还必须原样保留 `order`、`complete`、`retire`、`replacement`
+   等全部字段（用 `{ ...section, text }` 而不是挑字段重建）。dsh 0.3 起 assembly 的
+   section 都带数值 `order`，宿主会把它写入 `system/message` 事件的
+   `source.sections` 并做无损 JSON 校验——一旦 `order` 变成 `undefined`，整轮运行
+   会直接失败：`session event "system/message" carries non-JSON-serializable data`
+   （v0.3.5 及更早版本的实际事故，v0.3.6 修复并用回归测试钉住）。
 7. **查询定位失败**：`locate` 捕获全部异常并返回 `ok: false` + 可读消息，
    绝不抛出；查询只是辅助功能，不能连累保存与预览。组装提示词本身失败时
    （例如 `systemPrompt` 服务未就绪），同样只降级成「暂时无法定位」。
