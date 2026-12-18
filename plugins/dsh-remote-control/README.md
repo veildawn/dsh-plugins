@@ -8,9 +8,9 @@ DSH 特权 API。
 
 - 远程浏览器先显示全屏 **Unlock Screen**，认证前不挂载工作区根界面。
 - 仅在 `enabled: true` 时改写 Host 鉴权：未认证且未带 `?token=` 的**非回环**根路径直接返回 index.html，让锁屏能加载，避免旧版静默注入 launch token 造成的 `ERR_TOO_MANY_REDIRECTS`。回环浏览器没有锁屏，继续收到官方 401（提示改用 `dsh web` 打印的 `?token=` 链接），不会拿到永远连不上的空壳界面。
-- **解锁后由 Host 补齐官方浏览器会话**（`POST /dsh-remote-control/session`）：密钥校验通过后，插件用进程 launch token 完成一次原生 token 交换，把 Connection 自己签发的会话 Cookie 回填给浏览器。官方 `/api/*`（包括驱动 `connection.state` 的 `remote.mux` 事件流）随后即可正常工作，远程页面不再停留在「自动重连中」。
+- **解锁后由 Host 补齐官方浏览器会话**（`POST /dsh-remote-control/session`）：密钥校验通过后，插件完成一次原生 launch-token 交换，把 Connection 自己签发的会话 Cookie 回填给浏览器。官方 `/api/*`（包括驱动 `connection.state` 的 `remote.mux` 事件流）随后即可正常工作，远程页面不再停留在「自动重连中」。DSH 0.3 起 token 交换经公开的 `webserver/entry-url` 事件取 token，再由宿主自己的回环监听器签发；0.2.x 仍走 `connection` 上的旧接口。
 - 浏览器 Cookie 门禁只对 `/dsh-remote-control` 及其兼容别名放行 401；官方 `/api/*` 与配置通道仍要求会话 Cookie。403（跨站 / 未信任 Host）始终拒绝，且在密钥比较之前判定。
-- 关闭远程访问（默认）时不劫持 `authorizeIndex` / `requestRejection`，也不签发任何会话。
+- 关闭远程访问（默认）时不改写宿主鉴权，也不签发任何会话。DSH 0.3 的放行点在 `connection.admit`：仅在启用后为锁屏根路径、远程控制 RPC 与合法局域网来源让路，官方 `/api/*` 保持要求会话。
 - 主 RPC 通道为 `/dsh-remote-control`，保留 `/ai-proxy-remote-control` 兼容别名。
 - 密钥使用恒定时间比较；未启用、未配置或密钥错误时拒绝特权调用。
 - 浏览器密钥暂存在 `localStorage` 的 `dsh-remote-control.secret`；可随时锁定并清除。
@@ -152,12 +152,17 @@ http://192.168.50.108:3081  ──►  127.0.0.1:<宿主随机端口>
 - 网关会把 `Host`/`Origin` 折成 `127.0.0.1` 才能过 `connection.admit` 的信任围栏，
   原始 authority 记在 `x-dsh-lan-origin` 头里，插件据此仍能识别「来自局域网」并下发锁屏页。
 - 浏览器自带 Cookie 绑定的是局域网 authority，折过 Host 后必然对不上，因此网关用宿主
-  launch token 现签一份绑定 `127.0.0.1` 的会话。
+  launch token 现签一份绑定 `127.0.0.1` 的会话。官方每次全新交换都会持久化一条独立的
+  浏览器登录并写到凭据账本，所以网关在所有监听、HTTP 请求与 WebSocket 升级间**共享同一份**
+  内存会话：首屏并发只换签一次，后续直接复用；在 Cookie 到期前才刷新一次，刷新失败时
+  仍使用尚未过期的旧会话，并对失败做短暂冷却以免重试放大。只有上游明确返回 401 才丢弃
+  被拒绝的那份 Cookie。Cookie 不写日志、不落盘，网关关闭后随内存释放。
 - WebSocket 升级（`/api/remote.mux`）同样转发；`connection` 与 `upgrade` 头在升级路径
   必须保留，删掉会让页面停在「重新连接中」。
 - 环境变量 `DSH_LAN_GATEWAY=0` 会完全不起这个网关（桌面端同样生效）。容器镜像默认
   带上它：网关不看 `enabled`，会在每一块非回环网卡上监听，并用进程 launch token
-  给每个转发请求补上已登录会话。容器里那些地址属于 Docker 网络，端口没有发布时
+  换一份已登录会话供所有转发请求复用（首签等待上限 30 秒，避免慢盘上的凭据落盘被误判为失败）。
+  容器里那些地址属于 Docker 网络，端口没有发布时
   其它容器仍然连得上。需要重新打开时用 `DSH_LAN_GATEWAY=1` 覆盖。
 
 `lanGatewayPort` 不要设成与回环端口相同，否则代理会抢走宿主端口。
@@ -187,7 +192,8 @@ cookie: <浏览器自身的会话 Cookie，按需携带>
 
 - 签发成功返回 `200 {"ok":true,"minted":true}`，并通过 `Set-Cookie` 下发 Connection 签发的会话
   Cookie（HttpOnly、SameSite=Strict、按 `host:port` 绑定，浏览器脚本读不到）。
-- 已经持有有效会话时返回 `200 {"ok":true,"minted":false}`，不重复下发。客户端据此区分
+- 浏览器已携带 `dsh-auth-*` Cookie 时返回 `200 {"ok":true,"minted":false}`；仍会下发一份
+  由官方交换续期的 Cookie，避免旧 Cookie 过期后卡在已解锁但没有会话的界面。客户端据此区分
   「本页是在没有会话的情况下启动的」：`minted: true` 时会自动刷新一次页面，让 SPA 在
   已有会话的干净状态下重新启动（刷新后的自动校验拿到 `minted:false`，因此不会循环刷新）。
 - `DELETE` 同一路径会清除该浏览器当前的 `dsh-auth-*` 会话 Cookie，供「锁定远程会话 /
@@ -380,4 +386,5 @@ npm pack --dry-run
 
 测试覆盖密钥比较与来源优先级、配置通道权限、主通道和兼容别名、固定白名单、Unlock
 Screen、LocalStorage 迁移、浏览器 API 重定向、`enabled` 开关下的 index 直通与 401 通道白名单，
-以及会话握手（签发/复用/清除、Host 栅栏、未启用、错误密钥、方法限制、无 launch token 的降级）。
+以及会话握手（签发/复用/清除、Host 栅栏、未启用、错误密钥、方法限制、无 launch token 的降级）
+和局域网网关的官方会话共享（并发单飞、跨请求/升级复用、到期续签、失败回退与冷却、上游拒绝后失效）。

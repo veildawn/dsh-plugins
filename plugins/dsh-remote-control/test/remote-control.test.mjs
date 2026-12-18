@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { SettingsProvider } from '@deepseek-ai/dsh-settings'
 import * as plugin from '../lib/index.js'
-import { DEFAULT_LAN_GATEWAY_PORT, startLanGateway, startLanGateways, probePortAvailable, isPortTakenError, describeBindFailure } from '../lib/lan-gateway.js'
+import { DEFAULT_LAN_GATEWAY_PORT, createLanSessionCookieSource, startLanGateway, startLanGateways, probePortAvailable, isPortTakenError, describeBindFailure } from '../lib/lan-gateway.js'
 
 const {
   CONFIG_RPC_CHANNEL,
@@ -249,6 +249,9 @@ test('index passthrough and 401 bypass are gated on enabled and limited to remot
   assert.equal(internals.isRemoteControlRpcPath('/dsh-remote-control-config'), false)
   assert.equal(internals.isRemoteControlRpcPath('/api'), false)
   assert.equal(internals.isRemoteControlRpcPath('/dsh-remote-control-extra'), false)
+  assert.equal(internals.isRemoteControlRpcPath(REMOTE_CONTROL_SESSION_PATH), false)
+  assert.equal(internals.isRemoteControlRpcPath(REMOTE_CONTROL_SESSION_PATH + '/'), false)
+  assert.equal(internals.isRemoteControlRpcPath(REMOTE_CONTROL_SESSION_PATH + '/nested'), false)
 
   assert.equal(internals.shouldServeUnauthenticatedIndex({ method: 'GET', url: '/' }, true, false), true)
   assert.equal(internals.shouldServeUnauthenticatedIndex({ method: 'HEAD', url: '/index.html' }, true, false), true)
@@ -278,6 +281,8 @@ test('index passthrough and 401 bypass are gated on enabled and limited to remot
   assert.equal(internals.shouldBypassBrowserAuthRejection({ url: '/dsh-remote-control' }, false), false)
   assert.equal(internals.shouldBypassBrowserAuthRejection({ url: '/api' }, true), false)
   assert.equal(internals.shouldBypassBrowserAuthRejection({ url: '/dsh-remote-control-config' }, true), false)
+  assert.equal(internals.shouldBypassBrowserAuthRejection({ url: REMOTE_CONTROL_SESSION_PATH }, true), false)
+  assert.equal(internals.shouldBypassBrowserAuthRejection({ url: REMOTE_CONTROL_SESSION_PATH + '?token=x' }, true), false)
 
   const { ctx, connection } = makeHost()
   let isAuthenticatedValue = false
@@ -345,12 +350,14 @@ test('index passthrough and 401 bypass are gated on enabled and limited to remot
   assert.equal(connection.requestRejection({ url: '/ai-proxy-remote-control' }), undefined)
   assert.equal(connection.requestRejection({ url: '/api' }), 401, '/api still requires the browser cookie')
   assert.equal(connection.requestRejection({ url: '/dsh-remote-control-config' }), 401)
+  assert.equal(connection.requestRejection({ url: REMOTE_CONTROL_SESSION_PATH }), 401, 'the handshake never bypasses Host admission')
   assert.equal(connection.requestRejection({ url: '/dsh-remote-control?trust=no' }), 403)
 
   // Verify connection.admit bypasses 401 for remote-control RPC channels
   assert.deepEqual(connection.admit({ url: '/dsh-remote-control' }), { peer: connection.browserPeer })
   assert.deepEqual(connection.admit({ url: '/ai-proxy-remote-control' }), { peer: connection.browserPeer })
   assert.deepEqual(connection.admit({ url: '/api' }), { rejection: 401 })
+  assert.deepEqual(connection.admit({ url: REMOTE_CONTROL_SESSION_PATH }), { rejection: 401 })
   assert.deepEqual(connection.admit({ url: '/dsh-remote-control?trust=no' }), { rejection: 403 })
 })
 
@@ -493,6 +500,7 @@ test('Host registers one exact session route that owns its response', async () =
   await connection.registrations.get(CONFIG_RPC_CHANNEL).handler('setEnabled', { enabled: true })
   const route = webServer.routes.get('exact:' + REMOTE_CONTROL_SESSION_PATH)
   assert(route, 'the session route is an exact route so the SPA fallback never claims it')
+  assert.equal(route.auth, 'anonymous', 'the shared secret is checked in the handler, before any Host session exists')
 
   const response = {
     writeHead(status, headers) { this.status = status; this.headers = headers },
@@ -1105,6 +1113,137 @@ test('局域网代理把网卡端口的请求转发到 127.0.0.1 上游', async 
     // Host 折成上游 authority：connection.admit 只认回环/绑定地址/trustedHosts，
     // 局域网 authority 会被判 403，故由代理改写。
     assert.match(body.text, new RegExp('host=127\\.0\\.0\\.1:' + targetPort))
+  } finally {
+    await gateway.close()
+    await new Promise((resolve) => upstream.close(resolve))
+  }
+})
+
+test('局域网网关的官方回环会话并发共用、跨请求复用并按到期续签', async () => {
+  const first = 'dsh-auth-gateway=first-signature; Max-Age=3600; Path=/; HttpOnly; SameSite=Strict'
+  const renewed = 'dsh-auth-gateway=renewed-signature; Max-Age=3600; Path=/; HttpOnly; SameSite=Strict'
+  let now = 1_000_000
+  let calls = 0
+  const source = createLanSessionCookieSource(async () => {
+    calls += 1
+    return calls === 1 ? first : renewed
+  }, { now: () => now })
+
+  const initial = await Promise.all(Array.from({ length: 8 }, () => source()))
+  assert.deepEqual(initial, Array(8).fill(first), '首屏并发资源只能触发一次官方交换')
+  assert.equal(calls, 1)
+  for (let i = 0; i < 20; i += 1) assert.equal(await source(), first)
+  assert.equal(calls, 1, '后续普通请求与 websocket 升级继续复用同一会话')
+
+  now += 3_539_999
+  assert.equal(await source(), first)
+  assert.equal(calls, 1)
+  now += 1
+  assert.equal(await source(), renewed)
+  assert.equal(calls, 2, '到期前才刷新一次')
+
+  source.invalidate(first)
+  assert.equal(await source(), renewed)
+  assert.equal(calls, 2, '已被替换的旧 Cookie 被上游拒绝时不能清掉新会话')
+  source.invalidate(renewed)
+  assert.equal(await source(), renewed)
+  assert.equal(calls, 3, '当前 Cookie 被官方 401 拒绝后允许立即重新签发')
+})
+
+test('局域网网关签发失败时并发只尝试一次、已有有效会话不被慢刷新误删', async () => {
+  const old = 'dsh-auth-gateway=old-signature; Max-Age=3600; Path=/'
+  const fresh = 'dsh-auth-gateway=fresh-signature; Max-Age=3600; Path=/'
+  let now = 1_000_000
+  let calls = 0
+  let outcome = 'old'
+  const source = createLanSessionCookieSource(async () => {
+    calls += 1
+    if (outcome === 'throw') throw new Error('credential ledger busy')
+    if (outcome === 'empty') return undefined
+    return outcome === 'old' ? old : fresh
+  }, { now: () => now })
+
+  assert.equal(await source(), old)
+  assert.equal(calls, 1)
+
+  now += 3_540_000
+  outcome = 'throw'
+  assert.deepEqual(
+    await Promise.all([source(), source(), source()]),
+    [old, old, old],
+    '续签仍在途或失败时继续使用尚未过期的旧会话',
+  )
+  assert.equal(calls, 2)
+  assert.equal(await source(), old, '失败冷却期内不再逐请求重签')
+  assert.equal(calls, 2)
+
+  now += 1000
+  outcome = 'new'
+  assert.equal(await source(), fresh)
+  assert.equal(calls, 3)
+
+  now = 4_541_000 + 3_600_000
+  outcome = 'empty'
+  assert.equal(await source(), undefined, '到达官方到期时间后不能继续交出旧 Cookie')
+  assert.equal(await source(), undefined)
+  assert.equal(calls, 4)
+  now += 1000
+  outcome = 'throw'
+  assert.equal(await source(), undefined)
+  assert.equal(await source(), undefined)
+  assert.equal(calls, 5, '没有可回退会话时失败也只尝试一次')
+  now += 1000
+  outcome = 'new'
+  assert.equal(await source(), fresh)
+  assert.equal(calls, 6)
+})
+
+test('局域网代理并发请求只带同一个官方回环 Cookie，上游拒绝后才换新会话', async () => {
+  const first = 'dsh-auth-gateway-cache=first-signature; Max-Age=3600; Path=/; HttpOnly'
+  const second = 'dsh-auth-gateway-cache=second-signature; Max-Age=3600; Path=/; HttpOnly'
+  const seen = []
+  let reject = true
+  const upstream = createServer((req, res) => {
+    seen.push({ cookie: req.headers.cookie, host: req.headers.host, url: req.url })
+    res.writeHead(reject ? 401 : 200, { 'content-type': 'text/plain' })
+    res.end(reject ? 'unauthorized' : 'ok')
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  let calls = 0
+  const gateway = await startLanGateway({
+    bindHost: '127.0.0.1',
+    port: 0,
+    targetPort: upstream.address().port,
+    mintCookie: async () => {
+      calls += 1
+      return calls === 1 ? first : second
+    },
+  })
+  const port = gateway.server.address().port
+  const request = (path) => new Promise((resolve, rejectPromise) => {
+    get(`http://127.0.0.1:${port}${path}`, (response) => {
+      response.resume()
+      response.on('end', () => resolve(response.statusCode))
+    }).on('error', rejectPromise)
+  })
+  try {
+    const statuses = await Promise.all(Array.from({ length: 10 }, (_, i) => request(`/api/item/${i}`)))
+    assert.deepEqual(statuses, Array(10).fill(401))
+    assert.equal(calls, 1, '既不能用无 Cookie 转发，也不能并发重复签发')
+    assert.equal(seen.length, 10)
+    for (const item of seen) {
+      assert.equal(item.cookie, first, '上游收到的就是官方完整 Set-Cookie 值')
+      assert.equal(item.host, `127.0.0.1:${upstream.address().port}`)
+      assert.match(item.url, /^\/api\/item\/\d+$/)
+    }
+
+    reject = false
+    assert.equal(await request('/api/retry-after-rejection'), 200)
+    assert.equal(calls, 2, '官方拒绝旧会话后只重签一次')
+    assert.equal(seen.at(-1).cookie, second)
+    assert.equal(await request('/api/reuse-renewed'), 200)
+    assert.equal(calls, 2)
+    assert.equal(seen.at(-1).cookie, second)
   } finally {
     await gateway.close()
     await new Promise((resolve) => upstream.close(resolve))
@@ -2359,4 +2498,189 @@ test('local and desktop clients leave the host directory flow untouched', async 
       globalThis.location = previousLocation
     }
   }
+})
+
+// DSH 0.3 host: token auth moved into its own plugin ------------------------
+
+/**
+ * Model DSH 0.3: no browserAuth / authorizeIndex / requestRejection on the
+ * Connection service, a launch token published through webserver/entry-url,
+ * and a real local listener that performs the official token exchange.
+ */
+async function makeModernHost({ publishToken = true } = {}) {
+  const host = makeHost()
+  host.credentials.store.set(REMOTE_CONTROL_SECRET_REF, 'remote-test')
+  delete host.connection.browserAuth
+  delete host.connection.authorizeIndex
+  delete host.connection.requestRejection
+  host.connection.admit = () => ({ rejection: 401 })
+  host.connection.browserPeer = { id: 'browser-peer' }
+  const exchanges = []
+  const server = createServer((req, res) => {
+    exchanges.push({ url: req.url, host: req.headers.host })
+    res.writeHead(303, {
+      'set-cookie': [SESSION_COOKIE, 'dsh-auth-stale=signature; Max-Age=0; Path=/'],
+    })
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  host.webServer.getOrigin = () => `http://127.0.0.1:${server.address().port}`
+  if (publishToken) {
+    host.ctx.on('webserver/entry-url', (baseUrl, entries) => {
+      entries.push({ label: 'dsh web', url: `${baseUrl}/?token=launch-token-1`, open: true })
+    })
+  }
+  return { ...host, exchanges, server }
+}
+
+async function closeModernHost(host) {
+  await new Promise((resolve) => host.server.close(resolve))
+}
+
+test('DSH 0.3 mints the official session through entry-url and a loopback exchange', async () => {
+  const host = await makeModernHost()
+  try {
+    await host.ctx.plugin(plugin).await()
+    const request = { method: 'POST', headers: { host: '192.168.1.128:3080' } }
+    const result = await internals.handleSessionRequest(
+      host.ctx, () => ({ enabled: true, secret: 'remote-test' }), request, { token: 'remote-test' },
+    )
+    assert.deepEqual(result, {
+      status: 200,
+      headers: { 'set-cookie': SESSION_COOKIE },
+      body: '{"ok":true,"minted":true}',
+    })
+    assert.equal(host.exchanges.length, 1)
+    assert.equal(host.exchanges[0].url, '/?token=launch-token-1')
+    assert.equal(host.exchanges[0].host, '192.168.1.128:3080', 'the cookie is minted for the caller authority')
+  } finally {
+    await closeModernHost(host)
+  }
+})
+
+test('DSH 0.3 renews a carried session without asking the client to refresh again', async () => {
+  const host = await makeModernHost()
+  try {
+    await host.ctx.plugin(plugin).await()
+    const request = {
+      method: 'POST',
+      headers: { host: '192.168.1.128:3080', cookie: 'dsh-auth-hash=old-signature' },
+    }
+    const result = await internals.handleSessionRequest(
+      host.ctx, () => ({ enabled: true, secret: 'remote-test' }), request, { token: 'remote-test' },
+    )
+    assert.equal(result.status, 200)
+    assert.deepEqual(result.headers, { 'set-cookie': SESSION_COOKIE }, 'an existing cookie is still renewed')
+    assert.equal(result.body, '{"ok":true,"minted":false}', 'no second reload on the refreshed page')
+    assert.equal(host.exchanges.length, 1)
+  } finally {
+    await closeModernHost(host)
+  }
+})
+
+test('DSH 0.3 reports 503 when no entry URL carries a launch token', async () => {
+  const host = await makeModernHost({ publishToken: false })
+  try {
+    await host.ctx.plugin(plugin).await()
+    const request = { method: 'POST', headers: { host: '192.168.1.128:3080' } }
+    const result = await internals.handleSessionRequest(
+      host.ctx, () => ({ enabled: true, secret: 'remote-test' }), request, { token: 'remote-test' },
+    )
+    assert.equal(result.status, 503)
+    assert.equal(result.body.includes('Host 无法签发浏览器会话'), true)
+    assert.equal(host.exchanges.length, 0)
+  } finally {
+    await closeModernHost(host)
+  }
+})
+
+test('DSH 0.3 installs the admission hook for the unlock screen and RPC paths', async () => {
+  const host = await makeModernHost()
+  try {
+    await host.ctx.plugin(plugin).await()
+    const configure = host.connection.registrations.get(CONFIG_RPC_CHANNEL).handler
+    assert.equal((await configure('setEnabled', { enabled: true })).ok, true)
+
+    const unlock = host.connection.admit({ method: 'GET', url: '/', headers: { host: '192.168.1.20:3080' } })
+    assert.deepEqual(unlock, { peer: host.connection.browserPeer }, 'the remote lock screen can load without a session')
+    const rpc = host.connection.admit({ method: 'POST', url: '/dsh-remote-control' })
+    assert.deepEqual(rpc, { peer: host.connection.browserPeer })
+    assert.deepEqual(
+      host.connection.admit({ method: 'GET', url: '/api/models', headers: { host: '192.168.1.20:3080' } }),
+      { rejection: 401 },
+      'official /api routes still require a browser session',
+    )
+  } finally {
+    await closeModernHost(host)
+  }
+})
+
+// Cordis service access is scoped by injection. These services reproduce the
+// shape of the DSH 0.3 Host: `connection.authentication` is a nested service,
+// and HostConnectionService.admit() reads it through its own `this`.
+
+class TraceableAuthentication extends Service {
+  constructor(ctx) {
+    super(ctx, 'connection.authentication')
+    this.calls = []
+  }
+  authenticate(request) {
+    this.calls.push(request)
+    return { rejection: 401 }
+  }
+}
+
+class TraceableConnection extends Service {
+  constructor(ctx) {
+    super(ctx, 'connection')
+    this.authentication = ctx['connection.authentication']
+    this.browserPeer = { id: 'browser-peer' }
+    this.registrations = new Map()
+    this.rpc = { handle: (channel, handler, options) => {
+      this.registrations.set(channel, { channel, handler, options })
+      return () => this.registrations.delete(channel)
+    } }
+  }
+  admit(request) {
+    return this.authentication.authenticate(request)
+  }
+}
+
+async function makeTraceableModernHost() {
+  const ctx = new Context()
+  const settings = new MemorySettings(ctx)
+  const credentials = new FakeCredentials(ctx)
+  const webServer = new FakeWebServer(ctx)
+  const authentication = new TraceableAuthentication(ctx)
+  credentials.store.set(REMOTE_CONTROL_SECRET_REF, 'remote-test')
+  let connection
+  await ctx.plugin({
+    inject: ['connection.authentication'],
+    apply(hostCtx) { connection = new TraceableConnection(hostCtx) },
+  }).await()
+  return { ctx, settings, credentials, webServer, authentication, connection }
+}
+
+test('DSH 0.3 runs admission and entry-url emission from a nested-service-injected scope', async () => {
+  const host = await makeTraceableModernHost()
+  await host.ctx.plugin(plugin).await()
+  const configure = host.connection.registrations.get(CONFIG_RPC_CHANNEL).handler
+  assert.equal((await configure('setEnabled', { enabled: true })).ok, true)
+
+  // Reach the installed hook through a caller that injects only `connection`,
+  // as the plugin's own request handlers do. Reading the nested authentication
+  // service from that caller's uninjected scope throws inside Cordis.
+  let connectionFromRpcCaller
+  await host.ctx.plugin({
+    inject: ['connection'],
+    apply(callerCtx) { connectionFromRpcCaller = callerCtx.connection },
+  }).await()
+  const rpcRequest = { method: 'POST', url: '/dsh-remote-control', headers: { host: '192.168.1.20:3080' } }
+  assert.deepEqual(connectionFromRpcCaller.admit(rpcRequest), { peer: host.connection.browserPeer })
+  assert.equal(host.authentication.calls.length, 1)
+  const request = { method: 'POST', url: REMOTE_CONTROL_SESSION_PATH, headers: { host: '192.168.1.20:3080' } }
+  assert.deepEqual(connectionFromRpcCaller.admit(request), { rejection: 401 })
+  assert.equal(host.authentication.calls.length, 2)
+  assert.deepEqual(connectionFromRpcCaller.admit(request), { rejection: 401 })
+  assert.equal(host.authentication.calls.length, 3, 'the session handshake never bypasses official admission')
 })

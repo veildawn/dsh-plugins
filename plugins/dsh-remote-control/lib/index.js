@@ -9,6 +9,8 @@
  */
 import z from '@deepseek-ai/schemastery'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { networkInterfaces } from 'node:os'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -853,17 +855,24 @@ function sentSessionCookieName(request) {
 }
 
 /**
- * Capture the browser-session cookie Connection would set for the caller's
- * authority by running the native process-token exchange against a synthetic
- * request. Connection owns cookie naming, signing, attributes and authority
- * binding, so the plugin relays the header it produces instead of
- * re-implementing the session format.
- * @param connection - Host Connection service holding `browserAuth`.
- * @param request - caller request carrying the target `host` header.
- * @returns the `Set-Cookie` value, `''` when the caller already holds a
- * session, or undefined when this build exposes no process launch token.
+ * Timeout for the local, loopback-only launch-token exchange.
+ *
+ * Signing a fresh browser login persists it through the Host's credential
+ * ledger, which can be slow on disks with queued writes or a ledger that has
+ * accumulated many prior logins. Timing out at five seconds used to make the
+ * gateway discard the response while the exchange still created a login;
+ * repeating that on every resource amplified both latency and ledger growth.
+ * Keep this above realistic disk stalls, and reuse the resulting Cookie at the
+ * gateway so a slow write is paid once instead of once per request.
  */
-export function captureSessionCookie(connection, request) {
+const SESSION_EXCHANGE_TIMEOUT_MS = 30_000
+
+/**
+ * Legacy (DSH <= 0.2.x) exchange: the Host exposed the launch token and the
+ * index authorizer directly on `connection`. Kept so one bundle serves both
+ * generations of the Host without a version check.
+ */
+function legacyCaptureSessionCookie(connection, request) {
   const launchToken = connection?.browserAuth?.launchToken
   if (typeof launchToken !== 'string' || launchToken.length === 0) return undefined
   const authorize = connection?.authorizeIndex
@@ -887,6 +896,104 @@ export function captureSessionCookie(connection, request) {
 }
 
 /**
+ * Pick the freshly minted cookie from an official token exchange. The exchange
+ * also expires stale authorities' cookies, so the response may carry several
+ * `Set-Cookie` values; only the non-expiring `dsh-auth-*` one is the session for
+ * the authority this caller asked for.
+ */
+function mintedSessionCookie(setCookie) {
+  const values = Array.isArray(setCookie) ? setCookie : typeof setCookie === 'string' ? [setCookie] : []
+  return values.find((value) => value.startsWith('dsh-auth-') && !/;\s*max-age=0(?:;|$)/i.test(value))
+}
+
+/**
+ * Run the official launch-token exchange over the Host's own loopback listener.
+ * The authority comes from the caller's `Host` header, so the cookie Connection
+ * signs is bound to the browser origin that will actually use it. Nothing here
+ * re-implements the cookie format: the Host mints it and we relay its header.
+ */
+function exchangeSessionCookie(origin, token, authority) {
+  return new Promise((resolve) => {
+    let url
+    try { url = new URL('/', origin) } catch { resolve(undefined); return }
+    url.searchParams.set('token', token)
+    const transport = url.protocol === 'https:' ? httpsRequest : httpRequest
+    let settled = false
+    const finish = (value) => { if (!settled) { settled = true; resolve(value) } }
+    let outgoing
+    try {
+      outgoing = transport(url, {
+        method: 'GET',
+        headers: { host: authority },
+        timeout: SESSION_EXCHANGE_TIMEOUT_MS,
+      }, (incoming) => {
+        const cookie = mintedSessionCookie(incoming.headers['set-cookie'])
+        incoming.resume()
+        finish(incoming.statusCode === 303 ? cookie : undefined)
+      })
+    } catch {
+      finish(undefined)
+      return
+    }
+    outgoing.on('timeout', () => { outgoing.destroy(); finish(undefined) })
+    outgoing.on('error', () => finish(undefined))
+    outgoing.end()
+  })
+}
+
+/**
+ * Capture the browser-session cookie Connection would set for the caller's
+ * authority.
+ *
+ * DSH 0.3 moved token authentication into its own plugin: `connection` no
+ * longer exposes `browserAuth` or `authorizeIndex`. The supported seam is the
+ * `webserver/entry-url` event, whose entries carry the process launch token,
+ * plus a real `GET /?token=…` against the Host's own listener. The old direct
+ * exchange is kept for hosts that still expose it.
+ *
+ * @param ctx - Host plugin context (`connection` + `webServer` + event bus), or
+ * a legacy `connection` service for the old direct-exchange path.
+ * @param request - caller request carrying the target `host` header.
+ * @returns the `Set-Cookie` value, `''` when the caller already holds a
+ * session, or undefined when this build cannot mint one.
+ */
+export async function captureSessionCookie(ctx, request) {
+  // A Cordis context is a proxy: reading an uninjected service throws, so
+  // identify it by its service methods before touching any service field.
+  const isContext = typeof ctx?.get === 'function' || typeof ctx?.emit === 'function'
+  let connection = ctx
+  if (isContext) {
+    connection = ctx.connection ?? ctx.get('connection')
+    if (typeof connection?.browserAuth?.launchToken === 'string'
+        && connection.browserAuth.launchToken.length > 0
+        && typeof connection.authorizeIndex === 'function') {
+      return legacyCaptureSessionCookie(connection, request)
+    }
+  } else if (connection?.browserAuth !== undefined || typeof connection?.authorizeIndex === 'function') {
+    return legacyCaptureSessionCookie(connection, request)
+  }
+
+  const webServer = ctx?.webServer ?? ctx?.get?.('webServer')
+  if (typeof ctx?.emit !== 'function' || typeof webServer?.getOrigin !== 'function') return undefined
+  let origin
+  try { origin = webServer.getOrigin() } catch { return undefined }
+
+  const entries = []
+  try { ctx.emit('webserver/entry-url', origin, entries) } catch { return undefined }
+  let token
+  for (const entry of entries) {
+    try {
+      const candidate = new URL(entry?.url).searchParams.get('token')
+      if (candidate) { token = candidate; break }
+    } catch { /* an unrelated entry is not an authentication URL */ }
+  }
+  if (!token) return undefined
+  const authority = requestHeader(request, 'host')
+  if (!authority) return undefined
+  return exchangeSessionCookie(origin, token, authority)
+}
+
+/**
  * Resolve one session handshake: mint the official browser session for a caller
  * that proved the shared secret, or drop the session it minted earlier.
  *
@@ -900,6 +1007,24 @@ export function captureSessionCookie(connection, request) {
  * @param body - parsed JSON handshake body.
  * @returns status, optional headers and optional JSON body for the route.
  */
+function connectionRejection(connection, request) {
+  if (typeof connection?.requestRejection === 'function') return connection.requestRejection(request)
+  if (typeof connection?.admit === 'function') {
+    const result = connection.admit(request)
+    return result !== null && typeof result === 'object' && 'rejection' in result ? result.rejection : undefined
+  }
+  return undefined
+}
+
+function hasBrowserSession(connection, request) {
+  if (typeof connection?.browserAuth?.isAuthenticated === 'function') return connection.browserAuth.isAuthenticated(request)
+  /* DSH 0.3 admits the session route through this plugin's own hook, so
+     `connection.admit` can no longer tell whether the browser holds a session.
+     The caller inspects its Cookie header instead and still receives a fresh
+     Cookie from the official exchange. */
+  return false
+}
+
 export async function handleSessionRequest(ctx, options, request, body) {
   const connection = ctx.connection
   const method = request?.method
@@ -910,7 +1035,7 @@ export async function handleSessionRequest(ctx, options, request, body) {
   }
   // 403 (cross-site or untrusted authority) stays Connection's call: a host we
   // do not serve must not learn whether the presented secret matches.
-  if (typeof connection?.requestRejection === 'function' && connection.requestRejection(request) === 403) {
+  if (connectionRejection(connection, request) === 403) {
     return sessionFailure(403, 'forbidden', 'Remote Control session requests require a trusted host')
   }
   if (options().enabled !== true) return sessionFailure(403, 'forbidden', '远程控制未在宿主机启用')
@@ -928,15 +1053,20 @@ export async function handleSessionRequest(ctx, options, request, body) {
       },
     }
   }
-  if (typeof connection?.browserAuth?.isAuthenticated === 'function' && connection.browserAuth.isAuthenticated(request)) {
+  if (hasBrowserSession(connection, request)) {
     return { status: 200, body: sessionOpened(false) }
   }
-  const cookie = captureSessionCookie(connection, request)
+  const carriedCookie = sentSessionCookieName(request) !== undefined
+  const cookie = await captureSessionCookie(ctx, request)
   if (cookie === undefined) {
     return sessionFailure(503, 'unavailable', 'Host 无法签发浏览器会话，请改用 dsh web 打印的带 token 链接访问')
   }
   if (cookie === '') return { status: 200, body: sessionOpened(false) }
-  return { status: 200, headers: { 'set-cookie': cookie }, body: sessionOpened(true) }
+  /* The exchange always returns a Cookie so an expired one gets replaced. A
+     browser that already carried one must see `minted: false`, otherwise the
+     client's one-time reload becomes an infinite refresh loop. */
+  const minted = typeof connection?.browserAuth?.isAuthenticated === 'function' ? true : !carriedCookie
+  return { status: 200, headers: { 'set-cookie': cookie }, body: sessionOpened(minted) }
 }
 
 /** Own one session handshake HTTP exchange on the browser carrier. */
@@ -989,6 +1119,10 @@ function requestPathname(request) {
 /** Remote-control RPC prefixes that authenticate via payload token, not the browser cookie. */
 export function isRemoteControlRpcPath(pathname) {
   if (typeof pathname !== 'string' || pathname.length === 0) return false
+  /* The session handshake is an HTTP route, not an RPC method. It validates
+     the shared secret itself, but must still pass through the Host's normal
+     admission first so an untrusted authority cannot mint a browser cookie. */
+  if (pathname === REMOTE_CONTROL_SESSION_PATH || pathname.startsWith(REMOTE_CONTROL_SESSION_PATH + '/')) return false
   for (const channel of [REMOTE_CONTROL_RPC_CHANNEL, ...REMOTE_CONTROL_RPC_ALIASES]) {
     if (pathname === channel || pathname.startsWith(channel + '/')) return true
   }
@@ -1040,6 +1174,27 @@ export function apply(ctx, config) {
   const scope = openSettingsScope(ctx, NS, Config, config)
   current = () => unwrapConfig(scope.get())
 
+  /* DSH 0.3 moved credential verification into the nested Cordis service
+     `connection.authentication`. HostConnectionService.admit() reads that
+     service through its traced `this`; calling it from our outer scope, which
+     only injected `connection`, throws "cannot get property
+     connection.authentication without inject" before the session response can
+     be written. Install everything in a child scope that declares the nested
+     service too. 0.2.x has no such service, so it keeps the outer scope and
+     its legacy hooks. */
+  let nestedAuthentication = false
+  try {
+    nestedAuthentication = typeof ctx.get === 'function' && ctx.get('connection.authentication') !== undefined
+  } catch { /* a host that refuses the lookup is an older host */ }
+  const install = (installCtx) => installRemoteControl(installCtx, options)
+  if (nestedAuthentication) {
+    ctx.inject(['connection', 'webServer', 'connection.authentication'], install)
+  } else {
+    install(ctx)
+  }
+}
+
+function installRemoteControl(ctx, options) {
   ctx.inject(['webServer'], (webServerCtx) => {
     const polyfillScript = `<script>(function(){if(typeof globalThis!=="undefined"){const c=globalThis.crypto||(globalThis.crypto={});if(typeof c.randomUUID!=="function"){c.randomUUID=function(){if(typeof c.getRandomValues==="function"){return([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,function(d){return(d^c.getRandomValues(new Uint8Array(1))[0]&15>>d/4).toString(16);});}return"xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g,function(p){const r=Math.random()*16|0;return(p==="x"?r:r&3|8).toString(16);});};}}})();</script>`
     webServerCtx.webServer.tapIndex(html => html.replace('<head>', '<head>' + polyfillScript))
@@ -1049,6 +1204,10 @@ export function apply(ctx, config) {
     sessionCtx.effect(() => sessionCtx.webServer.register({
       kind: 'exact',
       path: REMOTE_CONTROL_SESSION_PATH,
+      /* The handshake authenticates with the shared secret inside its handler.
+         Leaving the route at the default `required` auth makes the Host refuse
+         remote callers before that check can run. */
+      auth: 'anonymous',
       handler: (request, response) => serveSessionRoute(sessionCtx, options, request, response),
     }), 'remote-control: browser session handshake')
   })
@@ -1076,7 +1235,7 @@ export function apply(ctx, config) {
       /* 浏览器自带的 Cookie 绑定局域网 authority，折过 Host 后对不上；
          网关用宿主的 launch token 现签一份绑定 127.0.0.1 的会话。 */
       const mintCookie = async () => {
-        const cookie = captureSessionCookie(gatewayCtx.connection, {
+        const cookie = await captureSessionCookie(gatewayCtx, {
           headers: { host: `127.0.0.1:${targetPort}` },
         })
         return typeof cookie === 'string' && cookie.length > 0 ? cookie : undefined
@@ -1110,7 +1269,8 @@ export function apply(ctx, config) {
 
   ctx.inject(['connection'], (connectionCtx) => {
     const connection = connectionCtx.connection
-    if (connection && connection.browserAuth && typeof connection.authorizeIndex === 'function') {
+    const legacyAuthorizer = Boolean(connection?.browserAuth && typeof connection.authorizeIndex === 'function')
+    if (legacyAuthorizer) {
       const origAuthorizeIndex = connection.authorizeIndex.bind(connection)
       connection.authorizeIndex = function (request, response) {
         const enabled = options().enabled
@@ -1118,21 +1278,44 @@ export function apply(ctx, config) {
         if (shouldServeUnauthenticatedIndex(request, enabled, authenticated)) return true
         return origAuthorizeIndex(request, response)
       }
+    }
 
-      if (typeof connection.admit === 'function') {
-        const origAdmit = connection.admit.bind(connection)
-        connection.admit = function (request) {
-          const res = origAdmit(request)
-          if (res && 'rejection' in res) {
-            if (res.rejection === 401 && shouldBypassBrowserAuthRejection(request, options().enabled)) {
-              return { peer: connection.browserPeer }
+    /* DSH 0.3 moved index admission and the Host fence into connection.admit.
+       Install this hook for every generation: it is the only seam that lets
+       the remote Unlock Screen load before a browser session exists. */
+    if (connection && typeof connection.admit === 'function') {
+      const origAdmit = connection.admit.bind(connection)
+      connection.admit = function (request) {
+        const enabled = options().enabled
+        const probed = origAdmit(request)
+        const authenticated = probed !== null && typeof probed === 'object' && 'peer' in probed
+        if (shouldServeUnauthenticatedIndex(request, enabled, authenticated)) {
+          return { peer: connection.browserPeer }
+        }
+        let res = probed
+        if (res !== null && typeof res === 'object' && 'rejection' in res) {
+          if (res.rejection === 401 && shouldBypassBrowserAuthRejection(request, enabled)) {
+            return { peer: connection.browserPeer }
+          }
+          if (res.rejection === 403 && enabled) {
+            const hostHeader = requestHeader(request, 'host')
+            const lanOrigin = requestHeader(request, LAN_ORIGIN_HEADER)
+            if (hostHeader) {
+              const lanIps = getLocalLanAddresses()
+              const isLocalLan = lanIps.some((ip) => hostHeader === ip || hostHeader.startsWith(ip + ':'))
+                // 网关请求的 Host 已被折成回环，原始 authority 在标记头里
+                || (typeof lanOrigin === 'string' && lanIps.some((ip) => lanOrigin === ip || lanOrigin.startsWith(ip + ':')))
+              // Downgrade to 401 so the gate and session handshake can run;
+              // the shared secret is still checked by the route itself.
+              if (isLocalLan) return { rejection: 401 }
             }
           }
-          return res
         }
+        return res
       }
+    }
 
-      if (typeof connection.requestRejection === 'function') {
+    if (legacyAuthorizer && typeof connection.requestRejection === 'function') {
         const origRequestRejection = connection.requestRejection.bind(connection)
         connection.requestRejection = function (request) {
           // 当远程控制启用时，如果 Host 未显式配置当前局域网 IP 到 trustedHosts，
@@ -1154,7 +1337,6 @@ export function apply(ctx, config) {
           if (res === 401 && shouldBypassBrowserAuthRejection(request, options().enabled)) return undefined
           return res
         }
-      }
     }
 
     connectionCtx.connection.rpc.handle(

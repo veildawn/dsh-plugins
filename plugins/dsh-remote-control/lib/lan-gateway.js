@@ -133,6 +133,93 @@ export function describeBindFailure(bindHost, port, error) {
   return `无法监听 ${bindHost}:${port}：${error?.message ?? String(error)}`
 }
 
+const SESSION_SOURCE = Symbol('dsh-remote-control.lan-session-source')
+const SESSION_MINT_RETRY_MS = 1000
+
+/** Read a Set-Cookie lifetime without touching its opaque signed value. */
+function cookieExpiry(cookie, issuedAt) {
+  const maxAge = /(?:^|;\s*)max-age=(\d+)(?:;|$)/i.exec(cookie)
+  if (maxAge !== null) return issuedAt + Number(maxAge[1]) * 1000
+  const expires = /(?:^|;\s*)expires=([^;]+?)(?:;|$)/i.exec(cookie)
+  if (expires === null) return undefined
+  const parsed = Date.parse(expires[1])
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+/** Renew an admitted browser session shortly before it expires, never per request. */
+function refreshDeadline(issuedAt, expiresAt) {
+  if (expiresAt === undefined) return undefined
+  const lifetime = Math.max(0, expiresAt - issuedAt)
+  return expiresAt - Math.min(60_000, Math.floor(lifetime / 4))
+}
+
+/**
+ * Keep one official browser session for the loopback authority used by the LAN
+ * proxy. The Host persists every fresh launch-token exchange as a distinct
+ * browser login. Calling it for every static resource or RPC therefore both
+ * serialises on the credential ledger and grows it without bound; concurrent
+ * page loads must share one in-flight exchange instead.
+ *
+ * Use the previous Cookie while a renewal runs (and if that renewal fails) so a
+ * slow credential write cannot turn a still-valid session into a 401. An
+ * explicit upstream rejection invalidates only the rejected value.
+ *
+ * @param {() => Promise<string|undefined>} mintCookie
+ * @param {{ now?: () => number }} [options]
+ * @returns {() => Promise<string|undefined>} Cookie source carrying `invalidate`.
+ */
+export function createLanSessionCookieSource(mintCookie, { now = Date.now } = {}) {
+  if (typeof mintCookie !== 'function') throw new TypeError('mintCookie must be a function')
+  let cached
+  let pending
+  let retryAt = 0
+  const usable = (entry) => entry !== undefined && (entry.expiresAt === undefined || now() < entry.expiresAt)
+  const source = async () => {
+    if (usable(cached) && (cached.refreshAt === undefined || now() < cached.refreshAt)) {
+      return cached.cookie
+    }
+    if (now() < retryAt) return usable(cached) ? cached.cookie : undefined
+    if (pending === undefined) {
+      const previous = usable(cached) ? cached : undefined
+      pending = Promise.resolve()
+        .then(mintCookie)
+        .then((cookie) => {
+          if (typeof cookie !== 'string' || cookie.length === 0) {
+            if (!usable(cached)) cached = undefined
+            retryAt = now() + SESSION_MINT_RETRY_MS
+            return undefined
+          }
+          retryAt = 0
+          const issuedAt = now()
+          const expiresAt = cookieExpiry(cookie, issuedAt)
+          cached = { cookie, expiresAt, refreshAt: refreshDeadline(issuedAt, expiresAt) }
+          return cookie
+        }, () => {
+          if (!usable(cached)) cached = undefined
+          retryAt = now() + SESSION_MINT_RETRY_MS
+          return undefined
+        })
+        .finally(() => { pending = undefined })
+      return pending.then((cookie) => cookie ?? (usable(previous) ? previous.cookie : undefined))
+    }
+    const cookie = await pending
+    return cookie ?? (usable(cached) ? cached.cookie : undefined)
+  }
+  source.invalidate = (cookie) => {
+    if (cookie === undefined || cached?.cookie === cookie) {
+      cached = undefined
+      retryAt = 0
+    }
+  }
+  source[SESSION_SOURCE] = true
+  return source
+}
+
+function sessionCookieSource(mintCookie) {
+  if (typeof mintCookie !== 'function' || mintCookie[SESSION_SOURCE] === true) return mintCookie
+  return createLanSessionCookieSource(mintCookie)
+}
+
 /**
  * 启动局域网反向代理。
  * @param {object} options 代理参数。
@@ -142,31 +229,39 @@ export function describeBindFailure(bindHost, port, error) {
  * @param {() => Promise<string|undefined>} [options.mintCookie]
  *   取一份绑定 `127.0.0.1` authority 的会话 Cookie。浏览器自带的 Cookie 绑定的是
  *   局域网 authority，折过 Host 后必然对不上，因此由插件用 launch token 现签。
+ *   同一网关的并发请求与后续请求共享它，避免每次都创建新的官方登录。
  * @returns {Promise<{server: import('node:http').Server, close: () => Promise<void>}>}
  *   监听成功后返回 server 与关闭函数；端口占用等错误直接抛出。
  */
-export function startLanGateway({ bindHost, port, targetPort, mintCookie }) {
+export function startLanGateway(options) {
+  return startGateway({ ...options, mintCookie: sessionCookieSource(options.mintCookie) })
+}
+
+async function startGateway({ bindHost, port, targetPort, mintCookie }) {
   const withSession = async (source, forUpgrade = false) => {
     const headers = upstreamHeaders(source, targetPort, forUpgrade)
-    if (typeof mintCookie !== 'function') return headers
+    let cookie
+    if (typeof mintCookie !== 'function') return { headers, cookie }
     try {
-      const cookie = await mintCookie()
+      cookie = await mintCookie()
       if (typeof cookie === 'string' && cookie.length > 0) headers.cookie = cookie
       else delete headers.cookie
     } catch {
       delete headers.cookie
     }
-    return headers
+    return { headers, cookie }
   }
 
   const server = createServer(async (req, res) => {
+    const session = await withSession(req.headers)
     const upstream = httpRequest({
       host: '127.0.0.1',
       port: targetPort,
       method: req.method,
       path: req.url,
-      headers: await withSession(req.headers),
+      headers: session.headers,
     }, (upstreamRes) => {
+      if (upstreamRes.statusCode === 401) mintCookie?.invalidate?.(session.cookie)
       res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
       upstreamRes.pipe(res)
     })
@@ -179,13 +274,23 @@ export function startLanGateway({ bindHost, port, targetPort, mintCookie }) {
 
   // WebSocket 升级同样转发，否则远程页面的 remote.mux 流无法建立。
   server.on('upgrade', (req, socket, head) => {
-    void withSession(req.headers, true).then((headers) => {
+    void withSession(req.headers, true).then((session) => {
       const upstream = httpRequest({
         host: '127.0.0.1',
         port: targetPort,
         method: req.method,
         path: req.url,
-        headers,
+        headers: session.headers,
+      })
+      upstream.on('response', (upstreamRes) => {
+        if (upstreamRes.statusCode === 401) mintCookie?.invalidate?.(session.cookie)
+        upstreamRes.resume()
+        if (!socket.destroyed) {
+          socket.end(
+            `HTTP/1.1 ${upstreamRes.statusCode ?? 502} ${upstreamRes.statusMessage ?? ''}\r\n`
+            + 'Connection: close\r\nContent-Length: 0\r\n\r\n',
+          )
+        }
       })
       upstream.on('upgrade', (upstreamRes, upstreamSocket, upstreamHead) => {
         const lines = Object.entries(upstreamRes.headers)
@@ -236,11 +341,12 @@ export function startLanGateway({ bindHost, port, targetPort, mintCookie }) {
  *   close: () => Promise<void>}>}
  */
 export async function startLanGateways({ bindHosts, port, targetPort, mintCookie }) {
+  const sharedMintCookie = sessionCookieSource(mintCookie)
   const started = []
   const failures = []
   for (const bindHost of bindHosts) {
     try {
-      const handle = await startLanGateway({ bindHost, port, targetPort, mintCookie })
+      const handle = await startGateway({ bindHost, port, targetPort, mintCookie: sharedMintCookie })
       started.push({ bindHost, handle })
     } catch (error) {
       /* 失败原因在这里翻译成可直接展示的中文说明，调用方不必再解析 errno。 */
