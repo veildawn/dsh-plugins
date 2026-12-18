@@ -1198,11 +1198,11 @@ test('局域网网关签发失败时并发只尝试一次、已有有效会话�
   assert.equal(calls, 6)
 })
 
-test('局域网代理并发请求只带同一个官方回环 Cookie，上游拒绝后才换新会话', async () => {
+test('局域网代理并发请求复用同一份官方 Cookie，上游拒绝后才换新会话', async () => {
   const first = 'dsh-auth-gateway-cache=first-signature; Max-Age=3600; Path=/; HttpOnly'
   const second = 'dsh-auth-gateway-cache=second-signature; Max-Age=3600; Path=/; HttpOnly'
   const seen = []
-  let reject = true
+  let reject = false
   const upstream = createServer((req, res) => {
     seen.push({ cookie: req.headers.cookie, host: req.headers.host, url: req.url })
     res.writeHead(reject ? 401 : 200, { 'content-type': 'text/plain' })
@@ -1228,7 +1228,7 @@ test('局域网代理并发请求只带同一个官方回环 Cookie，上游拒�
   })
   try {
     const statuses = await Promise.all(Array.from({ length: 10 }, (_, i) => request(`/api/item/${i}`)))
-    assert.deepEqual(statuses, Array(10).fill(401))
+    assert.deepEqual(statuses, Array(10).fill(200))
     assert.equal(calls, 1, '既不能用无 Cookie 转发，也不能并发重复签发')
     assert.equal(seen.length, 10)
     for (const item of seen) {
@@ -1237,6 +1237,10 @@ test('局域网代理并发请求只带同一个官方回环 Cookie，上游拒�
       assert.match(item.url, /^\/api\/item\/\d+$/)
     }
 
+    // 401 会立即使会话失效；先让并发复用阶段做完，再单独验证失效重签，
+    // 避免「上游拒绝」与「并发请求取 Cookie」的先后顺序影响断言。
+    reject = true
+    assert.equal(await request('/api/rejected-by-upstream'), 401)
     reject = false
     assert.equal(await request('/api/retry-after-rejection'), 200)
     assert.equal(calls, 2, '官方拒绝旧会话后只重签一次')
